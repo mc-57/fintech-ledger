@@ -1,4 +1,5 @@
-import { useState, type SubmitEvent } from "react";
+import { useState, type SubmitEvent } from 'react';
+import { Link } from 'react-router';
 import './LoginForm.css';
 
 type LoginFormProps = {
@@ -13,12 +14,11 @@ type LoginFormProps = {
  */
 function LoginForm({ onLoginSuccess }: LoginFormProps) {
   // React state is the source of truth for each input's displayed value.
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
 
-  /** Handles the submit event supplied automatically by React. */
   function handleSubmit(event: SubmitEvent<HTMLFormElement>) {
-    // Prevent default HTML form navigation/reload so React can handle submission.
+    // Prevent default HTML form navigation/ full page reload so React can handle submission.
     event.preventDefault();
 
     // TODO: Call the login API and notify App only after authentication succeeds.
@@ -36,7 +36,7 @@ function LoginForm({ onLoginSuccess }: LoginFormProps) {
           id="email"
           type="email"
           value={email}
-          onChange={event => setEmail(event.target.value)}
+          onChange={(event) => setEmail(event.target.value)}
           required
         />
 
@@ -45,12 +45,16 @@ function LoginForm({ onLoginSuccess }: LoginFormProps) {
           id="password"
           type="password"
           value={password}
-          onChange={event => setPassword(event.target.value)}
+          onChange={(event) => setPassword(event.target.value)}
           required
         />
 
         {/* Native form validation runs before normal submission; backend validation is still required. */}
         <button type="submit">Login</button>
+
+        <p>
+          Don't have an account? <Link to="/register">Register</Link>
+        </p>
       </form>
     </div>
   );
