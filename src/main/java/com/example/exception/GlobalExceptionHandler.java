@@ -9,6 +9,7 @@ import com.example.user.exception.EmailAlreadyExistsException;
 import com.example.user.exception.InvalidPasswordException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.authentication.BadCredentialsException;
 import org.springframework.validation.FieldError;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.MissingRequestHeaderException;
@@ -162,6 +163,14 @@ public class GlobalExceptionHandler {
         return ResponseEntity.status(HttpStatus.CONFLICT).body(response);
     }
 
+    /**
+     * Handles password constraint violations during user registration.
+     *
+     * Thrown by UserService when the password exceeds BCrypt's
+     * maximum supported length of 72 bytes.
+     *
+     * HTTP 400: The supplied input violates password requirements.
+     */
     @ExceptionHandler(InvalidPasswordException.class)
     public ResponseEntity<ApiError> handleInvalidPassword(
             InvalidPasswordException ex) {
@@ -173,5 +182,31 @@ public class GlobalExceptionHandler {
         );
 
         return ResponseEntity.badRequest().body(response);
+    }
+
+    /**
+     * Handles failed credential verification during user login.
+     *
+     * Thrown by Spring Security when the supplied credentials
+     * do not match a registered user's credentials.
+     *
+     * Returns a generic message to avoid revealing whether
+     * the email address or password is incorrect.
+     *
+     * HTTP 401: Authentication has failed.
+     */
+    @ExceptionHandler(BadCredentialsException.class)
+    public ResponseEntity<ApiError> handleBadCredentials(
+            BadCredentialsException ex) {
+
+        ApiError response = new ApiError(
+                401,
+                "INVALID_CREDENTIALS",
+                "Invalid email or password"
+        );
+
+        return ResponseEntity
+                .status(HttpStatus.UNAUTHORIZED)
+                .body(response);
     }
 }

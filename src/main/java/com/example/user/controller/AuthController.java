@@ -1,7 +1,10 @@
 package com.example.user.controller;
 
+import com.example.user.dto.LoginRequest;
+import com.example.user.dto.LoginResponse;
 import com.example.user.dto.RegisterRequest;
 import com.example.user.dto.RegisterResponse;
+import com.example.user.service.AuthService;
 import com.example.user.service.UserService;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
@@ -16,9 +19,13 @@ import org.springframework.web.bind.annotation.RestController;
 public class AuthController {
 
     private final UserService userService;
+    private final AuthService authService;
 
-    public AuthController(UserService userService) {
+    public AuthController(
+            UserService userService,
+            AuthService authService) {
         this.userService = userService;
+        this.authService = authService;
     }
 
     @PostMapping("/register")
@@ -28,5 +35,14 @@ public class AuthController {
         RegisterResponse response = userService.register(request);
 
         return ResponseEntity.status(HttpStatus.CREATED).body(response);
+    }
+
+    @PostMapping("/login")
+    public ResponseEntity<LoginResponse> login(
+            @Valid @RequestBody LoginRequest request) {
+
+        LoginResponse response = authService.login(request);
+
+        return ResponseEntity.ok(response);
     }
 }
