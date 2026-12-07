@@ -2,16 +2,21 @@ package com.example.transfer.service;
 
 import com.example.account.entity.AccountEntity;
 import com.example.account.repository.AccountRepository;
+import com.example.support.TestSecurityContext;
 import com.example.transfer.dto.TransferRequest;
 import com.example.transfer.entity.TransferIdempotencyEntity;
 import com.example.transfer.exception.IdempotencyConflictException;
 import com.example.transfer.model.Transfer;
 import com.example.transfer.repository.TransferIdempotencyRepository;
 import com.example.transfer.repository.TransferRepository;
+import com.example.user.entity.UserEntity;
+import com.example.user.repository.UserRepository;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
+import org.springframework.test.context.ActiveProfiles;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
@@ -24,10 +29,8 @@ import java.util.concurrent.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 // Test-only credentials allow the full Spring context to initialize.
-@SpringBootTest(properties = {
-                "app.security.username=test-admin",
-                "app.security.password=test-password"
-})
+@SpringBootTest
+@ActiveProfiles("test")
 @Testcontainers
 class TransferConcurrencyIntegrationTest {
 
@@ -46,7 +49,19 @@ class TransferConcurrencyIntegrationTest {
     private AccountRepository accountRepository;
 
     @Autowired
+    private UserRepository userRepository;
+
+    @Autowired
     private TransferIdempotencyRepository idempotencyRepository;
+
+    private UserEntity userOne;
+    private UserEntity userTwo;
+
+    @BeforeEach
+    void setUp() {
+        userOne = createTestUser("Test User One");
+        userTwo = createTestUser("Test User Two");
+    }
 
     // Same key, identical payloads — one transfer
     @Test
@@ -54,11 +69,17 @@ class TransferConcurrencyIntegrationTest {
 
         // ARRANGE
         AccountEntity sender = accountRepository.save(
-                new AccountEntity("Sender", new BigDecimal("500.00"))
+                new AccountEntity(
+                        "Sender",
+                        new BigDecimal("500.00"),
+                        userOne)
         );
 
         AccountEntity recipient = accountRepository.save(
-                new AccountEntity("Recipient", BigDecimal.ZERO)
+                new AccountEntity(
+                        "Recipient",
+                        BigDecimal.ZERO,
+                        userTwo)
         );
 
         Long senderId = sender.getId();
@@ -87,10 +108,17 @@ class TransferConcurrencyIntegrationTest {
                 readyGate.countDown();
                 startGate.await();
 
-                return transferService.transfer(
-                        idempotencyKey,
-                        request
-                );
+                TestSecurityContext.authenticate(userOne.getEmail());
+
+                try {
+                    return transferService.transfer(
+                            idempotencyKey,
+                            request
+                    );
+                } finally {
+                    TestSecurityContext.clear();
+                }
+
             };
 
             // Submit both tasks.
@@ -138,7 +166,7 @@ class TransferConcurrencyIntegrationTest {
 
             // ASSERT 5: Idempotency reservation is completed.
             var record = idempotencyRepository
-                    .findByIdempotencyKey(idempotencyKey)
+                    .findByUserIdAndIdempotencyKey(userOne.getId(), idempotencyKey)
                     .orElseThrow();
 
             assertEquals(firstResult.id(), record.getTransferId());
@@ -157,11 +185,17 @@ class TransferConcurrencyIntegrationTest {
 
         // ARRANGE
         AccountEntity sender = accountRepository.save(
-                new AccountEntity("Sender", new BigDecimal("500.00"))
+                new AccountEntity(
+                        "Sender",
+                        new BigDecimal("500.00"),
+                        userOne)
         );
 
         AccountEntity recipient = accountRepository.save(
-                new AccountEntity("Recipient", BigDecimal.ZERO)
+                new AccountEntity(
+                        "Recipient",
+                        BigDecimal.ZERO,
+                        userTwo)
         );
 
         Long senderId = sender.getId();
@@ -193,20 +227,35 @@ class TransferConcurrencyIntegrationTest {
                 readyGate.countDown();
                 startGate.await();
 
-                return transferService.transfer(
-                        firstKey,
-                        firstRequest
-                );
+                TestSecurityContext.authenticate(userOne.getEmail());
+
+                try {
+
+                    return transferService.transfer(
+                            firstKey,
+                            firstRequest
+                    );
+                } finally {
+                    TestSecurityContext.clear();
+                }
+
             };
 
             Callable<Transfer> transferTaskTwo = () -> {
                 readyGate.countDown();
                 startGate.await();
 
-                return transferService.transfer(
-                        secondKey,
-                        secondRequest
-                );
+                TestSecurityContext.authenticate(userOne.getEmail());
+
+                try {
+                    return transferService.transfer(
+                            secondKey,
+                            secondRequest
+                    );
+                } finally {
+                    TestSecurityContext.clear();
+                }
+
             };
 
             // Submit both tasks.
@@ -266,11 +315,17 @@ class TransferConcurrencyIntegrationTest {
 
         // ARRANGE
         AccountEntity sender = accountRepository.save(
-                new AccountEntity("Sender", new BigDecimal("500.00"))
+                new AccountEntity(
+                        "Sender",
+                        new BigDecimal("500.00"),
+                        userOne)
         );
 
         AccountEntity recipient = accountRepository.save(
-                new AccountEntity("Recipient", BigDecimal.ZERO)
+                new AccountEntity(
+                        "Recipient",
+                        BigDecimal.ZERO,
+                        userTwo)
         );
 
         Long senderId = sender.getId();
@@ -301,20 +356,32 @@ class TransferConcurrencyIntegrationTest {
                 readyGate.countDown();
                 startGate.await();
 
-                return transferService.transfer(
-                        idempotencyKey,
-                        firstRequest
-                );
+                TestSecurityContext.authenticate(userOne.getEmail());
+
+                try {
+                    return transferService.transfer(
+                            idempotencyKey,
+                            firstRequest
+                    );
+                } finally {
+                    TestSecurityContext.clear();
+                }
             };
 
             Callable<Transfer> transferTaskTwo = () -> {
                 readyGate.countDown();
                 startGate.await();
 
-                return transferService.transfer(
-                        idempotencyKey,
-                        secondRequest
-                );
+                TestSecurityContext.authenticate(userOne.getEmail());
+
+                try {
+                    return transferService.transfer(
+                            idempotencyKey,
+                            secondRequest
+                    );
+                } finally {
+                    TestSecurityContext.clear();
+                }
             };
 
             // Submit both tasks.
@@ -400,7 +467,7 @@ class TransferConcurrencyIntegrationTest {
             );
 
             TransferIdempotencyEntity record = idempotencyRepository
-                    .findByIdempotencyKey(idempotencyKey)
+                    .findByUserIdAndIdempotencyKey(userOne.getId(), idempotencyKey)
                     .orElseThrow();
 
             // ASSERT 5: Idempotency reservation references the winning transfer.
@@ -415,5 +482,15 @@ class TransferConcurrencyIntegrationTest {
             startGate.countDown();
             executor.shutdownNow();
         }
+    }
+
+    private UserEntity createTestUser(String fullName) {
+        return userRepository.save(
+                new UserEntity(
+                        fullName,
+                        UUID.randomUUID() + "@example.com",
+                        "test-password-hash"
+                )
+        );
     }
 }

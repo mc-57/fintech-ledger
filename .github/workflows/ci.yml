@@ -30,6 +30,7 @@ jobs:
 
       - name: Build and run tests
         env:
-          APP_SECURITY_USERNAME: ci-test-admin
-          APP_SECURITY_PASSWORD: ci-test-password
+          # Test-only signing key required by JWT configuration.
+          # Never use this key in a deployed environment.
+          JWT_SECRET: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
         run: mvn --batch-mode verify

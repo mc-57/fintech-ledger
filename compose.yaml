@@ -26,6 +26,8 @@ services:
       DB_URL: jdbc:postgresql://postgres:5432/fintech_ledger_dev
       DB_USERNAME: ledger_user
       DB_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      # Supply the JWT signing key to the Spring Boot container.
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
     ports:
       - "127.0.0.1:8080:8080"
 

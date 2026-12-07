@@ -5,13 +5,17 @@ import jakarta.persistence.*;
 import java.time.Instant;
 
 /**
- * Stores idempotency records for completed transfers.
- *
- * NOTE: This version does not represent IN_PROGRESS requests.
- * TODO: Introduce atomic key reservation for concurrent retries.
+ * Stores user-scoped idempotency reservations and their transfer results.
+ * Supports safe retries without executing the same transfer twice
+ * within the idempotency retention window.
  */
 @Entity
-@Table(name = "transfer_idempotency")
+@Table(
+        name = "transfer_idempotency",
+        uniqueConstraints = @UniqueConstraint(
+                name = "uq_idempotency_user_key",
+                columnNames = {"user_id", "idempotency_key"}
+        ))
 public class TransferIdempotencyEntity {
 
     @Id
@@ -19,7 +23,7 @@ public class TransferIdempotencyEntity {
     private Long id;
 
     @Column(name = "idempotency_key", nullable = false,
-            unique = true, length = 128)
+            length = 128)
     private String idempotencyKey;
 
     @Column(name = "request_fingerprint", nullable = false,
@@ -35,6 +39,9 @@ public class TransferIdempotencyEntity {
     @Column(name = "expires_at", nullable = false)
     private Instant expiresAt;
 
+    @Column(name = "user_id", nullable = false)
+    private Long userId;
+
     protected TransferIdempotencyEntity(){}
 
     public TransferIdempotencyEntity(
@@ -42,13 +49,15 @@ public class TransferIdempotencyEntity {
             String requestFingerprint,
             Long transferId,
             Instant createdAt,
-            Instant expiresAt
+            Instant expiresAt,
+            Long userId
     ) {
         this.idempotencyKey = idempotencyKey;
         this.requestFingerprint = requestFingerprint;
         this.transferId = transferId;
         this.createdAt = createdAt;
         this.expiresAt = expiresAt;
+        this.userId = userId;
     }
 
     public Long getId() { return id; }
@@ -57,6 +66,8 @@ public class TransferIdempotencyEntity {
     public Long getTransferId() { return transferId; }
     public Instant getCreatedAt() { return createdAt; }
     public Instant getExpiresAt() { return expiresAt; }
+    public Long getUserId() { return userId; }
+
     public void complete(Long transferId) { this.transferId = transferId; }
 
 }

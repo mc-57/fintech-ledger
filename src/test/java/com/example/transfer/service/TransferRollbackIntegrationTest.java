@@ -2,14 +2,20 @@ package com.example.transfer.service;
 
 import com.example.account.entity.AccountEntity;
 import com.example.account.repository.AccountRepository;
+import com.example.support.TestSecurityContext;
 import com.example.transfer.dto.TransferRequest;
 import com.example.transfer.entity.TransferEntity;
 import com.example.transfer.repository.TransferIdempotencyRepository;
 import com.example.transfer.repository.TransferRepository;
+import com.example.user.entity.UserEntity;
+import com.example.user.repository.UserRepository;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
+import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -20,9 +26,11 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 @SpringBootTest
+@ActiveProfiles("test")
 @Testcontainers
 class TransferRollbackIntegrationTest {
 
@@ -38,21 +46,46 @@ class TransferRollbackIntegrationTest {
     private AccountRepository accountRepository;
 
     @Autowired
+    private UserRepository userRepository;
+
+    @Autowired
     private TransferIdempotencyRepository idempotencyRepository;
 
     @MockitoBean
     private TransferRepository transferRepository;
+
+    private UserEntity userOne;
+    private UserEntity userTwo;
+
+    @BeforeEach
+    void setUp() {
+        userOne = createTestUser("Test User One");
+        userTwo = createTestUser("Test User Two");
+
+        TestSecurityContext.authenticate(userOne.getEmail());
+    }
+
+    @AfterEach
+    void tearDown() {
+        TestSecurityContext.clear();
+    }
 
     @Test
     void shouldRollbackBalancesWhenTransferRecordingFails() {
 
         // ARRANGE: Create two real accounts in PostgreSQL.
         AccountEntity sender = accountRepository.save(
-                new AccountEntity("Sender", new BigDecimal("500.00"))
+                new AccountEntity(
+                        "Sender",
+                        new BigDecimal("500.00"),
+                        userOne)
         );
 
         AccountEntity recipient = accountRepository.save(
-                new AccountEntity("Recipient", new BigDecimal("100.00"))
+                new AccountEntity(
+                        "Recipient",
+                        new BigDecimal("100.00"),
+                        userTwo)
         );
 
         String key = UUID.randomUUID().toString();
@@ -68,12 +101,18 @@ class TransferRollbackIntegrationTest {
         when(transferRepository.save(any(TransferEntity.class)))
                 .thenThrow(new RuntimeException("Simulated transfer recording failure"));
 
-        // ACT & ASSERT: Execute transfer and expect failure.
-        // A failure must propagate from the transfer operation.
-        assertThrows(
+        // ACT & ASSERT: Execute transfer and verify the intended failure triggered the rollback.
+        RuntimeException exception = assertThrows(
                 RuntimeException.class,
                 () -> transferService.transfer(key, request)
         );
+
+        assertEquals(
+                "Simulated transfer recording failure",
+                exception.getMessage()
+        );
+
+        verify(transferRepository).save(any(TransferEntity.class));
 
         // ASSERT: Read database after the failed transaction.
         BigDecimal senderBalance = accountRepository.findById(sender.getId())
@@ -89,6 +128,18 @@ class TransferRollbackIntegrationTest {
         assertEquals(0, recipientBalance.compareTo(new BigDecimal("100.00")));
 
         // ASSERT: Verify no committed idempotency reservation.
-        assertTrue(idempotencyRepository.findByIdempotencyKey(key).isEmpty());
+        assertTrue(idempotencyRepository
+                .findByUserIdAndIdempotencyKey(userOne.getId(), key)
+                .isEmpty());
+    }
+
+    private UserEntity createTestUser(String fullName) {
+        return userRepository.save(
+                new UserEntity(
+                        fullName,
+                        UUID.randomUUID() + "@example.com",
+                        "test-password-hash"
+                )
+        );
     }
 }

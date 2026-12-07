@@ -2,6 +2,7 @@ package com.example.transfer.service;
 
 import com.example.account.model.Account;
 import com.example.account.service.AccountService;
+import com.example.security.CurrentUserService;
 import com.example.transfer.dto.TransferRequest;
 import com.example.transfer.entity.TransferEntity;
 import com.example.transfer.entity.TransferIdempotencyEntity;
@@ -11,6 +12,7 @@ import com.example.transfer.exception.InvalidAccountTransferException;
 import com.example.transfer.model.Transfer;
 import com.example.transfer.repository.TransferIdempotencyRepository;
 import com.example.transfer.repository.TransferRepository;
+import com.example.user.entity.UserEntity;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
@@ -45,11 +47,18 @@ class TransferServiceTest {
     @Mock
     private TransferIdempotencyRepository idempotencyRepository;
 
+    @Mock
+    private CurrentUserService currentUserService;
+
     @InjectMocks
     private TransferService transferService;
 
+    private static final Long USER_ID = 1L;
+
     @Test
     void shouldRejectTransferWhenFundsAreInsufficient() {
+
+        mockAuthenticatedUser();
 
         // ARRANGE: Prepare the test scenario and mock dependencies.
         // Sender has RM100, but attempts to transfer RM200.
@@ -59,12 +68,18 @@ class TransferServiceTest {
 
         // Simulate a new idempotency key so the service proceeds with the transfer.
         when(idempotencyRepository.reserveKey(
-                anyString(), anyString(), any(Instant.class), any(Instant.class)
+                anyString(),
+                anyString(),
+                any(Instant.class),
+                any(Instant.class),
+                eq(USER_ID)
         )).thenReturn(1);
 
         // Return controlled account data without accessing PostgreSQL.
-        when(accountService.getAccountByIdForUpdate(3L)).thenReturn(sender);
-        when(accountService.getAccountByIdForUpdate(4L)).thenReturn(recipient);
+        when(accountService.getOwnedAccountByIdForUpdate(3L, USER_ID))
+                .thenReturn(sender);
+        when(accountService.getAccountByIdForUpdate(4L))
+                .thenReturn(recipient);
 
         // ACT + ASSERT: assertThrows invokes transfer() and checks the exception type.
         assertThrows(
@@ -82,17 +97,25 @@ class TransferServiceTest {
     @Test
     void shouldTransferFundsSuccessfully() {
 
+        mockAuthenticatedUser();
+
         // ARRANGE: Prepare accounts and the transfer request.
         Account sender = new Account(3L, "Sender", new BigDecimal("500.00"));
         Account recipient = new Account(4L, "Recipient", new BigDecimal("100.00"));
         TransferRequest request = new TransferRequest(3L, 4L, new BigDecimal("200.00"));
 
         when(idempotencyRepository.reserveKey(
-                anyString(), anyString(), any(Instant.class), any(Instant.class)
+                anyString(),
+                anyString(),
+                any(Instant.class),
+                any(Instant.class),
+                eq(USER_ID)
         )).thenReturn(1);
 
-        when(accountService.getAccountByIdForUpdate(3L)).thenReturn(sender);
-        when(accountService.getAccountByIdForUpdate(4L)).thenReturn(recipient);
+        when(accountService.getOwnedAccountByIdForUpdate(3L, USER_ID))
+                .thenReturn(sender);
+        when(accountService.getAccountByIdForUpdate(4L))
+                .thenReturn(recipient);
 
         // Mock JPA save: assign a fake database ID so the service can continue.
         // thenAnswer returns the same entity that TransferService passed to save().
@@ -110,10 +133,12 @@ class TransferServiceTest {
                         "test-fingerprint",
                         null,
                         Instant.now(),
-                        Instant.now().plusSeconds(86400)
+                        Instant.now().plusSeconds(86400),
+                        USER_ID
                 );
 
-        when(idempotencyRepository.findByIdempotencyKey("test-key-002"))
+        when(idempotencyRepository
+                .findByUserIdAndIdempotencyKey(USER_ID, "test-key-002"))
                 .thenReturn(Optional.of(reservation));
 
         // ACT: Execute transfer().
@@ -166,6 +191,8 @@ class TransferServiceTest {
     @Test
     void shouldRejectSameKeyWithDifferentRequest() {
 
+        mockAuthenticatedUser();
+
         // ARRANGE: A completed reservation belongs to a different request.
         // Its stored fingerprint differs from the fingerprint calculated for this incoming request.
         String key = "test-key-conflict";
@@ -179,17 +206,22 @@ class TransferServiceTest {
                 "fingerprint-from-original-request",
                 99L,
                 Instant.now(),
-                Instant.now().plusSeconds(86400)
+                Instant.now().plusSeconds(86400),
+                USER_ID
         );
 
         // Simulate a conflict: the key already exists.
         // reserveKey() returns 0 when PostgreSQL skips an insert due to a conflict.
         when(idempotencyRepository.reserveKey(
-                anyString(), anyString(),
-                any(Instant.class), any(Instant.class)
+                anyString(),
+                anyString(),
+                any(Instant.class),
+                any(Instant.class),
+                eq(USER_ID)
         )).thenReturn(0);
 
-        when(idempotencyRepository.findByIdempotencyKey(key))
+        when(idempotencyRepository
+                .findByUserIdAndIdempotencyKey(USER_ID, key))
                 .thenReturn(Optional.of(existingRecord));
 
         // ACT & ASSERT: Different request data must be rejected.
@@ -199,11 +231,18 @@ class TransferServiceTest {
         );
 
         // ASSERT: Reject before reading/updating accounts or saving a new transfer.
-        verifyNoInteractions(accountService, transferRepository);
+        verify(accountService).verifyAccountOwnership(3L, USER_ID);
+
+        verify(accountService, never())
+                .updateAccount(any(Account.class));
+
+        verifyNoInteractions(transferRepository);
     }
 
     @Test
     void shouldReturnOriginalTransferForIdenticalRetry() throws NoSuchAlgorithmException {
+
+        mockAuthenticatedUser();
 
         // ARRANGE: Simulate a previously completed transfer.
         String key = "test-key-replay";
@@ -231,18 +270,23 @@ class TransferServiceTest {
                 fingerprint,
                 99L,
                 Instant.now(),
-                Instant.now().plusSeconds(86400)
+                Instant.now().plusSeconds(86400),
+                USER_ID
         );
 
         when(idempotencyRepository.reserveKey(
-                anyString(), anyString(),
-                any(Instant.class), any(Instant.class)
+                anyString(),
+                anyString(),
+                any(Instant.class),
+                any(Instant.class),
+                eq(USER_ID)
         )).thenReturn(0);
 
-        when(idempotencyRepository.findByIdempotencyKey(key))
+        when(idempotencyRepository
+                .findByUserIdAndIdempotencyKey(USER_ID, key))
                 .thenReturn(Optional.of(existingRecord));
 
-        when(transferRepository.findById(99L))
+        when(transferRepository.findByIdAndParticipant(99L, USER_ID))
                 .thenReturn(Optional.of(originalTransfer));
 
         // ACT: Retry with the same key and payload.
@@ -255,4 +299,10 @@ class TransferServiceTest {
         verify(transferRepository, never()).save(any(TransferEntity.class));
     }
 
+    private void mockAuthenticatedUser() {
+        UserEntity user = mock(UserEntity.class);
+
+        when(user.getId()).thenReturn(USER_ID);
+        when(currentUserService.getCurrentUser()).thenReturn(user);
+    }
 }

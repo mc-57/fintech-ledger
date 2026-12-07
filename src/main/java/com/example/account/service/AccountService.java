@@ -3,48 +3,75 @@ package com.example.account.service;
 import com.example.account.dto.CreateAccountRequest;
 import com.example.account.dto.DepositRequest;
 import com.example.account.entity.AccountEntity;
-import com.example.account.model.Account;
 import com.example.account.exception.AccountNotFoundException;
+import com.example.account.model.Account;
 import com.example.account.repository.AccountRepository;
+import com.example.security.CurrentUserService;
+import com.example.user.entity.UserEntity;
 import jakarta.transaction.Transactional;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
-import java.util.*;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.Comparator;
+import java.util.List;
 
 @Service
 public class AccountService {
 
     private final AccountRepository accountRepository;
+    private final CurrentUserService currentUserService;
 
-    public AccountService(AccountRepository accountRepository){
+    public AccountService(
+            AccountRepository accountRepository,
+            CurrentUserService currentUserService ) {
+
         this.accountRepository = accountRepository;
+        this.currentUserService = currentUserService;
     }
 
+    /** Creates a zero-balance account owned by the authenticated user. */
+    @Transactional
     public Account createAccount(CreateAccountRequest request) {
+
+        // Resolve the verified user who will own the new account.
+        UserEntity currentUser = currentUserService.getCurrentUser();
 
         AccountEntity accountEntity = new AccountEntity(
                 request.ownerName(),
-                BigDecimal.ZERO
+                BigDecimal.ZERO,
+                currentUser
         );
 
-        AccountEntity savedAccount = accountRepository.save(accountEntity);
+        AccountEntity savedAccount =
+                accountRepository.save(accountEntity);
 
         return toDomain(savedAccount);
     }
 
+    /**
+     * Retrieves an owned account. Missing and unauthorized accounts both
+     * produce AccountNotFoundException to avoid disclosing existence.
+     */
     public Account getAccountById(Long id) {
 
-        AccountEntity accountEntity = accountRepository.findById(id)
+        UserEntity currentUser = currentUserService.getCurrentUser();
+
+        // Enforce account identity and ownership in the same query.
+        AccountEntity accountEntity = accountRepository
+                .findByIdAndUser_Id(id, currentUser.getId())
                 .orElseThrow(() -> new AccountNotFoundException(id));
 
         return toDomain(accountEntity);
     }
 
+    /** Lists only accounts owned by the authenticated user. */
     public List<Account> getAllAccounts(){
 
-        List<AccountEntity> accountEntities = accountRepository.findAll();
+        UserEntity currentUser = currentUserService.getCurrentUser();
+
+        // Retrieve only accounts owned by the authenticated user.
+        List<AccountEntity> accountEntities =
+                accountRepository.findAllByUser_Id(currentUser.getId());
 
         return accountEntities.stream()
                 .map(this::toDomain)
@@ -53,41 +80,44 @@ public class AccountService {
     }
 
     /**
-     * Deposits funds using pessimistic row-level locking.
+     * Deposits funds into an account owned by the authenticated user.
      *
-     * @Transactional keeps the balance update within one transaction.
-     * PESSIMISTIC_WRITE prevents conflicting updates while the row is locked.
+     * Authorization:
+     * Ownership is enforced directly in the database query.
+     * Returns 404 if the account does not exist or belongs to another user.
      *
-     * LIMITATIONS:
-     * - Concurrent requests may wait for database locks.
-     * - Lock timeout handling is not yet implemented.
-     * - Deposits currently lack a durable deposit transaction record
-     *   and idempotency protection.
+     * Concurrency:
+     * Pessimistic row-level locking prevents lost updates during
+     * concurrent balance modifications.
      *
-     * TODO: Add automated concurrency integration tests.
+     * Transaction:
+     * Maintains the database lock throughout the balance update
+     * and releases it when the transaction commits or rolls back.
+     *
+     * Limitations: lock waits have no application-specific timeout handling;
+     * deposits lack persistent history and idempotency protection.
      */
     @Transactional
     public Account deposit(Long accountId, DepositRequest request) {
 
-        // Lock the account before readings its balance.
-        AccountEntity accountEntity = accountRepository.findByIdForUpdate(accountId)
+        UserEntity currentUser = currentUserService.getCurrentUser();
+
+        // Verify ownership and acquire the write lock in the same query.
+        AccountEntity accountEntity = accountRepository
+                .findOwnedAccountForUpdate(accountId, currentUser.getId())
                 .orElseThrow(() -> new AccountNotFoundException(accountId));
 
         BigDecimal newBalance = accountEntity.getBalance().add(request.amount());
 
         accountEntity.updateBalance(newBalance);
 
-        // No explicit save() required: JPA dirty checking persists
-        // changes to this managed entity within the transaction.
-        AccountEntity savedAccount = accountRepository.save(accountEntity);
-
-        return toDomain(savedAccount);
+        // Managed entity: dirty checking persists the balance at flush.
+        return toDomain(accountEntity);
     }
 
     /**
-     * Updates account data after a transfer operation.
-     * TransferService owns the transfer business logic, while
-     * AccountService manages access to account data.
+     * Internal transfer balance update. The caller must authorize the source
+     * and hold both account locks within the enclosing transaction.
      */
     public void updateAccount(Account account) {
 
@@ -96,25 +126,35 @@ public class AccountService {
 
         accountEntity.updateBalance(account.balance());
 
-        // NOTE: An explicit save() persists the update in our current design.
-        // With a service-level @Transactional, JPA dirty checking can persist
-        // changes to managed entities without an explicit save().
         accountRepository.save(accountEntity);
     }
 
     /**
-     * Retrieves an account while acquiring a database write lock.
-     *
-     * The lock prevents another transaction from modifying this
-     * account until the current transaction commits or roll back.
-     *
-     * NOTE: Must be called within an active transaction.
+     * Locks an account without checking ownership (e.g. transfer destination).
+     * Requires an active transaction and caller-managed authorization.
      */
     public Account getAccountByIdForUpdate(Long id) {
         AccountEntity entity = accountRepository.findByIdForUpdate(id)
                 .orElseThrow(() -> new AccountNotFoundException(id));
 
         return toDomain(entity);
+    }
+
+    /** Locks an owned source account within the caller's transaction. */
+    public Account getOwnedAccountByIdForUpdate(
+            Long accountId, Long userId) {
+
+        AccountEntity entity = accountRepository.findOwnedAccountForUpdate(accountId, userId)
+                .orElseThrow(() -> new AccountNotFoundException(accountId));
+
+        return toDomain(entity);
+    }
+
+    /** Checks ownership without loading an entity before transfer locking. */
+    public void verifyAccountOwnership(Long accountId, Long userId) {
+        if (!accountRepository.existsByIdAndUser_Id(accountId, userId)) {
+            throw new AccountNotFoundException(accountId);
+        }
     }
 
     private Account toDomain(AccountEntity entity) {

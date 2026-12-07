@@ -1,5 +1,6 @@
 package com.example.account.entity;
 
+import com.example.user.entity.UserEntity;
 import jakarta.persistence.*;
 
 import java.math.BigDecimal;
@@ -18,17 +19,26 @@ public class AccountEntity {
     @Column(nullable = false, precision = 19, scale = 2)
     private BigDecimal balance;
 
-    protected AccountEntity() {
+    /**
+     * Registered user who owns this account.
+     * (by default is EAGER) for ManyToOne
+     * Use LAZY fetching to avoid loading the associated
+     * user's details unnecessarily when retrieving accounts.
+     */
+    @ManyToOne(fetch = FetchType.LAZY, optional = false)
+    @JoinColumn(name = "user_id", nullable = false)
+    private UserEntity user;
 
+    protected AccountEntity() {
+        // No-argument constructor required by JPA
     }
 
-    // TODO: Add a constructor for creating a new account.
-    public AccountEntity(String ownerName, BigDecimal balance) {
+    public AccountEntity(String ownerName, BigDecimal balance, UserEntity user) {
         this.ownerName = ownerName;
         this.balance = balance;
+        this.user = user;
     }
 
-    // TODO: Add getters for the fields.
     public Long getId() {
         return id;
     }
@@ -41,7 +51,12 @@ public class AccountEntity {
         return balance;
     }
 
+    public UserEntity getUser() {
+        return user;
+    }
+
     public void updateBalance(BigDecimal newBalance) {
         this.balance = newBalance;
     }
+
 }
