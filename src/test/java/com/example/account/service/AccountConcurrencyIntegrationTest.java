@@ -4,10 +4,14 @@ import com.example.account.dto.DepositRequest;
 import com.example.account.entity.AccountEntity;
 import com.example.account.model.Account;
 import com.example.account.repository.AccountRepository;
+import com.example.support.TestSecurityContext;
+import com.example.user.entity.UserEntity;
+import com.example.user.repository.UserRepository;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
+import org.springframework.test.context.ActiveProfiles;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
@@ -18,6 +22,7 @@ import java.util.concurrent.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 @SpringBootTest
+@ActiveProfiles("test")
 @Testcontainers
 class AccountConcurrencyIntegrationTest {
 
@@ -32,13 +37,29 @@ class AccountConcurrencyIntegrationTest {
     @Autowired
     private AccountRepository accountRepository;
 
+    @Autowired
+    private UserRepository userRepository;
+
+    private UserEntity user;
+
     // Concurrent deposits — no lost updates
     @Test
     void shouldPreventLostUpdatesDuringConcurrentDeposits() throws Exception {
 
         // ARRANGE: Create an account with an initial balance of 500.00.
+        UserEntity user = userRepository.save(
+                new UserEntity(
+                        "Test User",
+                        "test@example.com",
+                        "test-password-hash"
+                )
+        );
+
         AccountEntity account = accountRepository.save(
-                new AccountEntity("Test Account", new BigDecimal("500.00"))
+                new AccountEntity(
+                        "Test Account",
+                        new BigDecimal("500.00"),
+                        user)
         );
 
         Long accountId = account.getId();
@@ -55,20 +76,34 @@ class AccountConcurrencyIntegrationTest {
             Callable<Account> deposit200 = () -> {
                 readyGate.countDown();
                 startGate.await();
-                return accountService.deposit(
-                        accountId,
-                        new DepositRequest(new BigDecimal("200.00"))
-                );
+
+                TestSecurityContext.authenticate(user.getEmail());
+
+                try {
+                    return accountService.deposit(
+                            accountId,
+                            new DepositRequest(new BigDecimal("200.00"))
+                    );
+                } finally {
+                    TestSecurityContext.clear();
+                }
             };
 
             // Worker 2: Deposit 300.00 into the same account.
             Callable<Account> deposit300 = () -> {
                 readyGate.countDown();
                 startGate.await();
-                return accountService.deposit(
-                        accountId,
-                        new DepositRequest(new BigDecimal("300.00"))
-                );
+
+                TestSecurityContext.authenticate(user.getEmail());
+
+                try {
+                    return accountService.deposit(
+                            accountId,
+                            new DepositRequest(new BigDecimal("300.00"))
+                    );
+                } finally {
+                    TestSecurityContext.clear();
+                }
             };
 
             // Submit both tasks. They will wait for startGate.

@@ -2,6 +2,7 @@ package com.example.transfer.service;
 
 import com.example.account.model.Account;
 import com.example.account.service.AccountService;
+import com.example.security.CurrentUserService;
 import com.example.transfer.dto.TransferRequest;
 import com.example.transfer.entity.TransferEntity;
 import com.example.transfer.entity.TransferIdempotencyEntity;
@@ -12,6 +13,7 @@ import com.example.transfer.exception.TransferNotFoundException;
 import com.example.transfer.model.Transfer;
 import com.example.transfer.repository.TransferIdempotencyRepository;
 import com.example.transfer.repository.TransferRepository;
+import com.example.user.entity.UserEntity;
 import jakarta.transaction.Transactional;
 import org.springframework.stereotype.Service;
 
@@ -26,58 +28,57 @@ import java.util.HexFormat;
 import java.util.List;
 
 /**
- * Handles money transfers between ledger accounts.
- * Uses AccountService for account access and balance updates,
- * and TransferRepository for persistent transfer records.
+ * Coordinates fund transfers, source-account authorization, ordered locking
+ * and persistent idempotency. AccountService manages account access and balances.
  */
 @Service
 public class TransferService {
 
+    private static final Duration IDEMPOTENCY_TTL = Duration.ofHours(24);
+
     private final AccountService accountService;
     private final TransferRepository transferRepository;
     private final TransferIdempotencyRepository idempotencyRepository;
-
-    private static final Duration IDEMPOTENCY_TTL = Duration.ofHours(24);
+    private final CurrentUserService currentUserService;
 
     public TransferService(
             AccountService accountService,
             TransferRepository transferRepository,
-            TransferIdempotencyRepository idempotencyRepository) {
+            TransferIdempotencyRepository idempotencyRepository,
+            CurrentUserService currentUserService) {
 
         this.accountService = accountService;
         this.transferRepository = transferRepository;
         this.idempotencyRepository = idempotencyRepository;
+        this.currentUserService = currentUserService;
     }
 
     /**
-     * Executes a transfer with persistent, concurrency-safe idempotency.
+     * Executes an authorized transfer or returns the result of an identical retry.
+     * Reservation, balance updates and transfer recording are atomic.
      *
-     * Atomically reserves the idempotency key before transferring funds.
-     * An identical retry returns the original transfer without changing balances.
-     *
-     * @Transactional ensures reservation, balance updates, transfer creation,
-     * and idempotency recording commit or roll back together.
-     *
-     * LIMITATIONS:
-     * - Expired keys are rejected until scheduled cleanup removes them.
-     * - A retry after cleanup may create a new transfer.
-     * - Competing requests may wait for the database transaction to finish.
-     *
-     * TODO: Consider a persistent business-level operation ID to detect duplicate transfers beyond the idempotency retention window.
-     * TODO: Add automated concurrency integration tests.
+     * Limitations: competing requests may wait; expired keys remain blocked until
+     * cleanup, after which a retry can create a new transfer.
      */
     @Transactional
     public Transfer transfer(String idempotencyKey, TransferRequest request) {
 
-        String fingerprint = generateFingerprint(request);
-        Instant now = Instant.now();
-
-        // Validate inexpensive business rules before acquiring database resources.
         if (request.fromAccountId().equals(request.toAccountId())){
             throw new InvalidAccountTransferException(
                     "Sender and recipient accounts must be different"
             );
         }
+
+        UserEntity currentUser = currentUserService.getCurrentUser();
+
+        // Authorize before reservation: retries bypass account locking.
+        accountService.verifyAccountOwnership(
+                request.fromAccountId(),
+                currentUser.getId()
+        );
+
+        String fingerprint = generateFingerprint(request);
+        Instant now = Instant.now();
 
         // Atomically claim the key using PostgreSQL's UNIQUE constraint.
         // 1 = reserved successfully; 0 = key already exists.
@@ -85,31 +86,68 @@ public class TransferService {
                 idempotencyKey,
                 fingerprint,
                 now,
-                now.plus(IDEMPOTENCY_TTL)
+                now.plus(IDEMPOTENCY_TTL),
+                currentUser.getId()
         );
 
         if(reserved == 0) {
-           return handleExistingIdempotencyKey(idempotencyKey, fingerprint);
+           return handleExistingIdempotencyKey(
+                   idempotencyKey,
+                   fingerprint,
+                   currentUser.getId());
         }
 
         List<Account> lockedAccounts = getLockedAccounts(
                 request.fromAccountId(),
-                request.toAccountId()
+                request.toAccountId(),
+                currentUser.getId()
         );
 
         Account sender = lockedAccounts.get(0);
         Account recipient = lockedAccounts.get(1);
 
-        validateTransfer(sender, recipient, request);
+        validateSufficientFunds(sender, request.amount());
 
         updateBalances(sender, recipient, request.amount());
 
         Transfer transfer = createTransferRecord(request);
 
         // Complete the existing reservation instead of inserting another record.
-        completeIdempotencyReservation(idempotencyKey, transfer.id());
+        completeIdempotencyReservation(
+                idempotencyKey,
+                transfer.id(),
+                currentUser.getId());
 
         return transfer;
+    }
+
+    /**
+     * Retrieves a transfer involving an account owned by the current user.
+     * Returns 404 for nonexistent or unauthorized transfers.
+     */
+    public Transfer getTransferById(Long id){
+
+        Long userId = currentUserService.getCurrentUser().getId();
+
+        TransferEntity entity = transferRepository
+                .findByIdAndParticipant(id, userId)
+                .orElseThrow(() -> new TransferNotFoundException(id));
+
+        return toDomain(entity);
+    }
+
+    /**
+     * Returns incoming and outgoing transfers involving the user's accounts.
+     */
+    public List<Transfer> getAllTransfers(){
+
+        Long userId = currentUserService.getCurrentUser().getId();
+
+        return transferRepository.findAllByParticipant(userId)
+                .stream()
+                .map(this::toDomain)
+                .sorted(Comparator.comparing(Transfer::id))
+                .toList();
     }
 
     /**
@@ -118,10 +156,11 @@ public class TransferService {
      */
     private Transfer handleExistingIdempotencyKey(
             String idempotencyKey,
-            String fingerprint) {
+            String fingerprint,
+            Long userId) {
 
         TransferIdempotencyEntity record = idempotencyRepository
-                .findByIdempotencyKey(idempotencyKey)
+                .findByUserIdAndIdempotencyKey(userId, idempotencyKey)
                 .orElseThrow(() -> new IllegalStateException(
                         "Existing idempotency reservation could not be found"
                 ));
@@ -148,66 +187,57 @@ public class TransferService {
         return getTransferById(record.getTransferId());
     }
 
-    /**
-     * Associates the completed transfer with its reserved idempotency key.
-     *
-     * The entity is managed by JPA, so dirty checking persists the
-     * transfer ID when the transaction commits.
-     */
+    /** Completes the existing reservation; dirty checking persists the change. */
     private void completeIdempotencyReservation(
             String idempotencyKey,
-            Long transferId) {
+            Long transferId,
+            Long userId) {
 
-        TransferIdempotencyEntity record = idempotencyRepository.findByIdempotencyKey(idempotencyKey)
+        TransferIdempotencyEntity record = idempotencyRepository
+                .findByUserIdAndIdempotencyKey(userId, idempotencyKey)
                 .orElseThrow(() -> new IllegalStateException(
                         "Reserved idempotency key not found"
-                )); // defensive check for unexpected state that breaks the reservation flow.
+                ));
 
         record.complete(transferId);
-        // JPA dirty checking persists this change at transaction commit.
+
     }
 
     /**
-     * Locks both accounts in asc ID order to reduce deadlock risk.
-     *
-     * NOTE: Locks are held until the enclosing transaction finishes.
-     * TODO(TRF): Add lock timeouts and concurrency integration tests.
+     * Locks accounts in ascending ID order to reduce deadlock risk, checking
+     * ownership only for the sender. Returns them in sender/recipient order.
+     * Locks are held until the enclosing transaction ends.
      */
     private List<Account> getLockedAccounts(
             Long fromAccountId,
-            Long toAccountId) {
-
-        // Defensive check: Prevent locking the same account twice.
-        // Cause: Internal programming-contract violation
-        // NOTE: public API continues using InvalidAccountTransferException
-        if (fromAccountId.equals(toAccountId)) {
-            throw new IllegalArgumentException(
-                    "Account IDs must be different when acquiring transfer locks"
-            );
-        }
+            Long toAccountId,
+            Long userId) {
 
         Long firstId = Math.min(fromAccountId, toAccountId);
         Long secondId = Math.max(fromAccountId, toAccountId);
 
-        Account first = accountService.getAccountByIdForUpdate(firstId);
-        Account second = accountService.getAccountByIdForUpdate(secondId);
+        Account first = firstId.equals(fromAccountId)
+                ? accountService.getOwnedAccountByIdForUpdate(firstId, userId)
+                : accountService.getAccountByIdForUpdate(firstId);
 
-        // Return accounts in their original sender/recipient order.
+        Account second = secondId.equals(fromAccountId)
+                ? accountService.getOwnedAccountByIdForUpdate(secondId, userId)
+                : accountService.getAccountByIdForUpdate(secondId);
+
         return fromAccountId.equals(firstId)
                 ? List.of(first, second)
                 : List.of(second, first);
     }
 
-    private void validateTransfer(Account sender, Account recipient, TransferRequest request) {
-
-        if (sender.balance().compareTo(request.amount()) < 0) {
+    private void validateSufficientFunds(Account sender, BigDecimal amount) {
+        if (sender.balance().compareTo(amount) < 0) {
             throw new InsufficientFundsException(
                     "Account " + sender.id() + " has insufficient funds"
             );
         }
     }
 
-    private void updateBalances(Account sender, Account recipient, BigDecimal amount){
+    private void updateBalances(Account sender, Account recipient, BigDecimal amount) {
 
         BigDecimal senderBalance = sender.balance().subtract(amount);
         BigDecimal recipientBalance = recipient.balance().add(amount);
@@ -228,6 +258,7 @@ public class TransferService {
         accountService.updateAccount(updatedRecipient);
     }
 
+
     private Transfer createTransferRecord(TransferRequest request){
 
         TransferEntity entity = new TransferEntity(
@@ -242,23 +273,6 @@ public class TransferService {
         return toDomain(savedTransfer);
     }
 
-    public Transfer getTransferById(Long id){
-
-        TransferEntity entity = transferRepository.findById(id)
-                .orElseThrow(() -> new TransferNotFoundException(id));
-
-        return toDomain(entity);
-    }
-
-    public List<Transfer> getAllTransfers(){
-
-        return transferRepository.findAll()
-                .stream()
-                .map(this::toDomain)
-                .sorted(Comparator.comparing(Transfer::id))
-                .toList();
-    }
-
     private Transfer toDomain(TransferEntity entity) {
         return new Transfer(
                 entity.getId(),
@@ -270,13 +284,8 @@ public class TransferService {
     }
 
     /**
-     * Generates a SHA-256 fingerprint to identify equivalent transfer requests.
-     *
-     * Includes sender, recipient, and amount because changing any of these
-     * fields changes the intended transfer operation.
-     *
-     * Normalizes the amount so values like 100.0 and 100.00
-     * produce the same fingerprint.
+     * Fingerprints sender, recipient and amount; normalizes decimal scale so
+     * equivalent amounts (100.0 and 100.00) produce the same hash.
      */
     private String generateFingerprint(TransferRequest request) {
 
